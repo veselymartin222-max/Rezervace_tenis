@@ -165,8 +165,8 @@ def uloz_spravce_tydne(pondeli_date, spravce_val):
 
 # --- TELEGRAM NOTIFIKACE ---
 def posli_zpravu_telegram(text):
-    token = get_secret_value("TELEGRAM_BOT_TOKEN")
-    chat_id = get_secret_value("TELEGRAM_CHAT_ID")
+    token = get_secret_value("9135472032:AAFSNoZ4mWxB3HwiFjJwjM2KZkL1-yLoen0")
+    chat_id = get_secret_value("1868558197")
     if not token or not chat_id:
         return
     url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -431,72 +431,78 @@ def bunka_kurtu(kurt_cislo, den_idx, blok):
         return f"{ikona}{html.escape(jmeno)}<br><small>({cena} Kč)</small>", True
     return "—", False
 
-# --- VYKRESLENÍ ROZPISU S PODÉLNOU ČAROU MEZI K1 A K2 A VYCENTROVANÝMI ČASY ---
+# --- VYKRESLENÍ ROZPISU: KURT 1 A KURT 2 POD SEBOU NA ŘÁDCÍCH ---
 html_parts = [
     """
     <div style="overflow-x: auto; border: 1px solid #d0d7de; border-radius: 8px;">
     <table style="width: 100%; border-collapse: collapse; text-align: center; font-size: 0.9rem;">
       <thead>
+        <tr style="background-color: #f0f2f6;">
+          <th style="padding: 8px 6px; border: 1px solid #cfd6df; border-bottom: 2px solid #9aa5b4; text-align: center; min-width: 55px;">Kurt</th>
     """
 ]
 
-# První řádek hlavičky: názvy dnů přes 2 sloupce (K1 + K2) + sloupec Čas vpravo
-hlavicka_dny = ['<tr style="background-color: #f0f2f6;">']
+# Hlavička dnů (jeden sloupec pro každý den)
 for den_idx, nazev_dne in enumerate(DNY_V_TYDNU):
     aktualni_datum = pondeli + timedelta(days=den_idx)
     zvyrazneni = " 📌" if aktualni_datum == vybrane_datum else ""
-    hlavicka_dny.append(
-        f'<th colspan="2" style="padding: 8px 6px; border: 1px solid #cfd6df; text-align: center;">'
+    html_parts.append(
+        f'<th style="padding: 8px 8px; border: 1px solid #cfd6df; border-bottom: 2px solid #9aa5b4; '
+        f'text-align: center; min-width: 135px;">'
         f'{nazev_dne} ({aktualni_datum.strftime("%d.%m.")}){zvyrazneni}</th>'
     )
-hlavicka_dny.append(
-    '<th rowspan="2" style="padding: 8px 10px; border: 1px solid #cfd6df; text-align: center; '
-    'vertical-align: middle; background-color: #e6ebf2; min-width: 110px;">Čas</th>'
+
+# Hlavička Čas vpravo (vycentrovaná)
+html_parts.append(
+    '<th style="padding: 8px 10px; border: 1px solid #cfd6df; border-bottom: 2px solid #9aa5b4; '
+    'text-align: center; vertical-align: middle; background-color: #e6ebf2; min-width: 110px;">Čas</th>'
+    '</tr></thead><tbody>'
 )
-hlavicka_dny.append("</tr>")
-html_parts.append("".join(hlavicka_dny))
 
-# Druhý řádek hlavičky: podélně rozdělené kurty K1 | K2 pro každý den
-hlavicka_kurty = ['<tr style="background-color: #f8f9fb;">']
-for _ in range(len(DNY_V_TYDNU)):
-    hlavicka_kurty.append(
-        '<th style="padding: 5px 6px; border-top: 1px solid #cfd6df; border-bottom: 2px solid #9aa5b4; '
-        'border-left: 1px solid #cfd6df; border-right: 1px solid #8c96a5; text-align: center; min-width: 115px;">Kurt 1</th>'
-    )
-    hlavicka_kurty.append(
-        '<th style="padding: 5px 6px; border-top: 1px solid #cfd6df; border-bottom: 2px solid #9aa5b4; '
-        'border-left: 1px solid #8c96a5; border-right: 2px solid #b5beca; text-align: center; min-width: 115px;">Kurt 2</th>'
-    )
-hlavicka_kurty.append("</tr></thead><tbody>")
-html_parts.append("".join(hlavicka_kurty))
-
-# Řádky časových bloků
+# Dva řádky (K1 nahoře, K2 dole) pro každý časový blok
 for blok in CASOVE_BLOKY:
-    radek_html = ["<tr>"]
+    # --- ŘÁDEK PRO KURT 1 ---
+    radek_k1 = [
+        '<tr>',
+        '<td style="padding: 6px 6px; border-top: 2px solid #9aa5b4; border-bottom: 1px dashed #b5beca; '
+        'border-left: 1px solid #cfd6df; border-right: 1px solid #cfd6df; background-color: #f8f9fb; '
+        'font-weight: 600; text-align: center; vertical-align: middle;">K1</td>'
+    ]
     for den_idx in range(len(DNY_V_TYDNU)):
         k1_obsah, k1_obsazeno = bunka_kurtu(1, den_idx, blok)
-        k2_obsah, k2_obsazeno = bunka_kurtu(2, den_idx, blok)
-
         k1_bg = "#eef6ee" if k1_obsazeno else "#ffffff"
-        k2_bg = "#eef6ee" if k2_obsazeno else "#ffffff"
-
-        radek_html.append(
-            f'<td style="padding: 7px 6px; border: 1px solid #d5dce4; border-right: 1px solid #7f8a99; '
-            f'background-color: {k1_bg}; text-align: center; vertical-align: middle;">{k1_obsah}</td>'
+        radek_k1.append(
+            f'<td style="padding: 6px 8px; border-top: 2px solid #9aa5b4; border-bottom: 1px dashed #b5beca; '
+            f'border-left: 1px solid #d5dce4; border-right: 1px solid #d5dce4; background-color: {k1_bg}; '
+            f'text-align: center; vertical-align: middle;">{k1_obsah}</td>'
         )
-        radek_html.append(
-            f'<td style="padding: 7px 6px; border: 1px solid #d5dce4; border-left: 1px solid #7f8a99; '
-            f'border-right: 2px solid #b5beca; background-color: {k2_bg}; text-align: center; '
-            f'vertical-align: middle;">{k2_obsah}</td>'
-        )
-
-    radek_html.append(
-        f'<td style="padding: 7px 10px; border: 1px solid #cfd6df; background-color: #f4f6f9; '
+    # Buňka Čas spojená přes oba řádky (K1 i K2)
+    radek_k1.append(
+        f'<td rowspan="2" style="padding: 7px 10px; border-top: 2px solid #9aa5b4; border-bottom: 2px solid #9aa5b4; '
+        f'border-left: 1px solid #cfd6df; border-right: 1px solid #cfd6df; background-color: #f4f6f9; '
         f'font-weight: 600; text-align: center; vertical-align: middle; white-space: nowrap;">'
         f'{html.escape(blok)}</td>'
     )
-    radek_html.append("</tr>")
-    html_parts.append("".join(radek_html))
+    radek_k1.append('</tr>')
+    html_parts.append("".join(radek_k1))
+
+    # --- ŘÁDEK PRO KURT 2 ---
+    radek_k2 = [
+        '<tr>',
+        '<td style="padding: 6px 6px; border-top: 1px dashed #b5beca; border-bottom: 2px solid #9aa5b4; '
+        'border-left: 1px solid #cfd6df; border-right: 1px solid #cfd6df; background-color: #f8f9fb; '
+        'font-weight: 600; text-align: center; vertical-align: middle;">K2</td>'
+    ]
+    for den_idx in range(len(DNY_V_TYDNU)):
+        k2_obsah, k2_obsazeno = bunka_kurtu(2, den_idx, blok)
+        k2_bg = "#eef6ee" if k2_obsazeno else "#ffffff"
+        radek_k2.append(
+            f'<td style="padding: 6px 8px; border-top: 1px dashed #b5beca; border-bottom: 2px solid #9aa5b4; '
+            f'border-left: 1px solid #d5dce4; border-right: 1px solid #d5dce4; background-color: {k2_bg}; '
+            f'text-align: center; vertical-align: middle;">{k2_obsah}</td>'
+        )
+    radek_k2.append('</tr>')
+    html_parts.append("".join(radek_k2))
 
 html_parts.append("</tbody></table></div>")
 st.markdown("".join(html_parts), unsafe_allow_html=True)
