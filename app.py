@@ -1,9 +1,9 @@
 import os
+import html
 import requests
 import streamlit as st
 import psycopg2
 from datetime import timedelta, date
-import pandas as pd
 
 # --- NASTAVENÍ STRÁNKY ---
 st.set_page_config(page_title="Pronájem kurtů TJ Sokol Hrabová", layout="wide")
@@ -73,15 +73,15 @@ def init_db():
         );
     """)
     cur.execute("""
-        CREATE TABLE IF NOT EXISTS sluzby (
-            datum DATE PRIMARY KEY,
-            clen_jmeno VARCHAR(100) NOT NULL
-        );
-    """)
-    cur.execute("""
         CREATE TABLE IF NOT EXISTS clenove_klubu (
             id SERIAL PRIMARY KEY,
             jmeno VARCHAR(100) UNIQUE NOT NULL
+        );
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS spravci_tydne (
+            tyden_pondeli DATE PRIMARY KEY,
+            spravce_jmeno VARCHAR(100) NOT NULL
         );
     """)
     cur.execute("SELECT COUNT(*) FROM clenove_klubu;")
@@ -138,6 +138,31 @@ def smaz_clena_klubu(clen_id):
     cur.close()
     conn.close()
 
+# --- SPRÁVCE NA TÝDEN ---
+def nacti_spravce_tydne(pondeli_date):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT spravce_jmeno FROM spravci_tydne WHERE tyden_pondeli = %s;", (pondeli_date,))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+    return row[0] if row else None
+
+def uloz_spravce_tydne(pondeli_date, spravce_val):
+    conn = get_connection()
+    cur = conn.cursor()
+    if not spravce_val or spravce_val == "— Bez správce —":
+        cur.execute("DELETE FROM spravci_tydne WHERE tyden_pondeli = %s;", (pondeli_date,))
+    else:
+        cur.execute("""
+            INSERT INTO spravci_tydne (tyden_pondeli, spravce_jmeno)
+            VALUES (%s, %s)
+            ON CONFLICT (tyden_pondeli) DO UPDATE SET spravce_jmeno = EXCLUDED.spravce_jmeno;
+        """, (pondeli_date, spravce_val))
+    conn.commit()
+    cur.close()
+    conn.close()
+
 # --- TELEGRAM NOTIFIKACE ---
 def posli_zpravu_telegram(text):
     token = get_secret_value("TELEGRAM_BOT_TOKEN")
@@ -150,7 +175,7 @@ def posli_zpravu_telegram(text):
     except Exception:
         pass
 
-# --- POMOCNÉ FUNKCE PRO ULOŽENÍ REZERVACE A SLUŽBY ---
+# --- POMOCNÁ FUNKCE PRO ULOŽENÍ REZERVACE ---
 def uloz_rezervaci(kurt_val, datum_val, blok_val, jmeno_val, cena_val, pravidelna_val):
     conn = get_connection()
     cur = conn.cursor()
@@ -185,21 +210,6 @@ def uloz_rezervaci(kurt_val, datum_val, blok_val, jmeno_val, cena_val, pravideln
         f"Cena: {cena_val} Kč\n"
         f"Typ: {typ_text}"
     )
-
-def uloz_sluzbu(datum_val, clen_val):
-    conn = get_connection()
-    cur = conn.cursor()
-    if clen_val == "— Bez služby —":
-        cur.execute("DELETE FROM sluzby WHERE datum = %s", (datum_val,))
-    else:
-        cur.execute("""
-            INSERT INTO sluzby (datum, clen_jmeno)
-            VALUES (%s, %s)
-            ON CONFLICT (datum) DO UPDATE SET clen_jmeno = EXCLUDED.clen_jmeno
-        """, (datum_val, clen_val))
-    conn.commit()
-    cur.close()
-    conn.close()
 
 # --- NAČTENÍ AKTUÁLNÍCH ČLENŮ KLUBU ---
 clenove_zaznamy = nacti_cleny_klubu()
@@ -237,7 +247,7 @@ vybrane_datum = st.session_state.vybrane_datum
 pondeli = vybrane_datum - timedelta(days=vybrane_datum.weekday())
 nedele = pondeli + timedelta(days=6)
 
-# --- NAČTENÍ REZERVACÍ A SLUŽEB PRO TÝDEN ---
+# --- NAČTENÍ REZERVACÍ A SPRÁVCE PRO TÝDEN ---
 def nacti_rezervace_tydne(pondeli_date):
     conn = get_connection()
     cur = conn.cursor()
@@ -254,34 +264,12 @@ def nacti_rezervace_tydne(pondeli_date):
     conn.close()
     return rows
 
-def nacti_sluzby_tydne(pondeli_date):
-    conn = get_connection()
-    cur = conn.cursor()
-    nedele_date = pondeli_date + timedelta(days=6)
-    cur.execute("""
-        SELECT datum, clen_jmeno
-        FROM sluzby
-        WHERE datum BETWEEN %s AND %s
-    """, (pondeli_date, nedele_date))
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
-    return {r[0]: r[1] for r in rows}
-
 rezervace = nacti_rezervace_tydne(pondeli)
-sluzby_mapa = nacti_sluzby_tydne(pondeli)
+spravce_tydne = nacti_spravce_tydne(pondeli)
 
-# --- PŘEHLED SLUŽEB NA HLAVNÍ STRÁNCE ---
+# --- HLAVNÍ NADPIS A ŘÁDEK SPRÁVCE NA TÝDEN ---
 st.subheader(f"Týdenní rozpis: {pondeli.strftime('%d.%m.%Y')} – {nedele.strftime('%d.%m.%Y')} (vybraný den: {vybrane_datum.strftime('%d.%m.%Y')})")
-
-sluzby_karty = st.columns(7)
-for den_idx, nazev_dne in enumerate(DNY_V_TYDNU):
-    akt_datum = pondeli + timedelta(days=den_idx)
-    clen_sluzba = sluzby_mapa.get(akt_datum, "—")
-    zvyrazneni = " 📌" if akt_datum == vybrane_datum else ""
-    with sluzby_karty[den_idx]:
-        st.markdown(f"**{nazev_dne[:2]} {akt_datum.strftime('%d.%m.')}**{zvyrazneni}")
-        st.caption(f"Služba: **{clen_sluzba}**")
+st.markdown(f"**Správce:** {spravce_tydne if spravce_tydne else '—'}")
 
 # --- RYCHLÁ ZÁLOŽKA PRO ZADÁNÍ REZERVACE DO KONKRÉTNÍHO POLÍČKA ---
 with st.expander("📝 Rychlé zadání pronájmu (výběr dne, času a kurtu)", expanded=False):
@@ -320,7 +308,7 @@ with st.expander("📝 Rychlé zadání pronájmu (výběr dne, času a kurtu)",
                 st.success(f"Uloženo: Kurt č. {r_kurt}, {cilove_datum.strftime('%d.%m.%Y')} ({r_blok}) – {final_jmeno}.")
                 st.rerun()
 
-# --- POSTRANNÍ PANEL: REZERVACE, SLUŽBY, ČLENOVÉ A MAZÁNÍ ---
+# --- POSTRANNÍ PANEL: REZERVACE, SPRÁVCE TÝDNE, ČLENOVÉ A MAZÁNÍ ---
 with st.sidebar:
     st.header("➕ Nová rezervace")
     with st.form("nova_rezervace", clear_on_submit=True):
@@ -342,6 +330,18 @@ with st.sidebar:
                 uloz_rezervaci(f_kurt, f_datum, f_blok, final_jmeno, f_cena, f_pravidelna)
                 st.success("Rezervace uložena!")
                 st.rerun()
+
+    st.divider()
+    st.header("🛡️ Správce na týden")
+    with st.form("nastav_spravce"):
+        st.caption(f"Týden: {pondeli.strftime('%d.%m.%Y')} – {nedele.strftime('%d.%m.%Y')}")
+        moznosti_spravce = ["— Bez správce —"] + jen_jmena_clenu
+        aktualni_index = moznosti_spravce.index(spravce_tydne) if spravce_tydne in moznosti_spravce else 0
+        s_clen = st.selectbox("Správce (jedno jméno na týden)", moznosti_spravce, index=aktualni_index)
+        if st.form_submit_button("Uložit správce"):
+            uloz_spravce_tydne(pondeli, s_clen)
+            st.success("Správce pro tento týden uložen!")
+            st.rerun()
 
     st.divider()
     st.header("👥 Členové klubu")
@@ -368,17 +368,6 @@ with st.sidebar:
             st.rerun()
     else:
         st.caption("V databázi zatím nejsou žádní členové.")
-
-    st.divider()
-    st.header("🛡️ Služba na kurtu")
-    with st.form("nastav_sluzbu"):
-        s_datum = st.date_input("Datum služby", value=vybrane_datum)
-        moznosti_sluzby = ["— Bez služby —"] + jen_jmena_clenu
-        s_clen = st.selectbox("Kdo má službu", moznosti_sluzby)
-        if st.form_submit_button("Uložit službu"):
-            uloz_sluzbu(s_datum, s_clen)
-            st.success("Služba uložena!")
-            st.rerun()
 
     st.divider()
     st.header("🗑️ Smazat rezervaci")
@@ -419,7 +408,7 @@ with st.sidebar:
     else:
         st.caption("V tomto týdnu nejsou žádné rezervace ke smazání.")
 
-# --- MAPOVÁNÍ REZERVACÍ A KURT 1 + 2 POD SEBOU V BUŇCE ---
+# --- MAPOVÁNÍ REZERVACÍ ---
 celkova_trzba_tyden = 0
 mapa_rez = {}
 
@@ -432,68 +421,85 @@ for r in rezervace:
     if klic not in mapa_rez or not pravidelna:
         mapa_rez[klic] = (jmeno, cena, pravidelna)
 
-def popis_kurtu(kurt_cislo, den_idx, blok):
+def bunka_kurtu(kurt_cislo, den_idx, blok):
     global celkova_trzba_tyden
     klic = (kurt_cislo, den_idx, blok)
     if klic in mapa_rez:
         jmeno, cena, pravidelna = mapa_rez[klic]
         ikona = "🔁 " if pravidelna else ""
         celkova_trzba_tyden += cena
-        return f"K{kurt_cislo}: {ikona}{jmeno} ({cena} Kč)"
-    return f"K{kurt_cislo}: —"
+        return f"{ikona}{html.escape(jmeno)}<br><small>({cena} Kč)</small>", True
+    return "—", False
 
-data_tabulky = []
-sloupce_dnu = []
-
-for blok in CASOVE_BLOKY:
-    radek = {}
-    for den_idx, nazev_dne in enumerate(DNY_V_TYDNU):
-        aktualni_datum = pondeli + timedelta(days=den_idx)
-        sluzba_text = sluzby_mapa.get(aktualni_datum)
-        sluzba_suffix = f" [🛡️ {sluzba_text}]" if sluzba_text else ""
-        sloupec_nazev = f"{nazev_dne} ({aktualni_datum.strftime('%d.%m.')}){sluzba_suffix}"
-        if sloupec_nazev not in sloupce_dnu:
-            sloupce_dnu.append(sloupec_nazev)
-
-        k1_text = popis_kurtu(1, den_idx, blok)
-        k2_text = popis_kurtu(2, den_idx, blok)
-        # Kurt č. 1 a č. 2 pod sebou v jedné buňce
-        radek[sloupec_nazev] = f"{k1_text}\n{k2_text}"
-
-    # Časový blok pevně na pravém okraji
-    radek["Čas"] = blok
-    data_tabulky.append(radek)
-
-df = pd.DataFrame(data_tabulky)
-
-# Vycentrování obsahu v tabulce (včetně sloupce Čas) a připnutí sloupce Čas vpravo
-st.markdown(
+# --- VYKRESLENÍ ROZPISU S PODÉLNOU ČAROU MEZI K1 A K2 A VYCENTROVANÝMI ČASY ---
+html_parts = [
     """
-    <style>
-    [data-testid="stDataFrame"] [role="gridcell"],
-    [data-testid="stDataFrame"] [role="columnheader"] {
-        text-align: center !important;
-        justify-content: center !important;
-        white-space: pre-line !important;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+    <div style="overflow-x: auto; border: 1px solid #d0d7de; border-radius: 8px;">
+    <table style="width: 100%; border-collapse: collapse; text-align: center; font-size: 0.9rem;">
+      <thead>
+    """
+]
 
-column_cfg = {
-    sl_den: st.column_config.TextColumn(sl_den, width="medium")
-    for sl_den in sloupce_dnu
-}
-column_cfg["Čas"] = st.column_config.TextColumn("Čas", width="small", pinned="right")
-
-st.dataframe(
-    df,
-    use_container_width=True,
-    hide_index=True,
-    row_height=64,
-    column_config=column_cfg,
+# První řádek hlavičky: názvy dnů přes 2 sloupce (K1 + K2) + sloupec Čas vpravo
+hlavicka_dny = ['<tr style="background-color: #f0f2f6;">']
+for den_idx, nazev_dne in enumerate(DNY_V_TYDNU):
+    aktualni_datum = pondeli + timedelta(days=den_idx)
+    zvyrazneni = " 📌" if aktualni_datum == vybrane_datum else ""
+    hlavicka_dny.append(
+        f'<th colspan="2" style="padding: 8px 6px; border: 1px solid #cfd6df; text-align: center;">'
+        f'{nazev_dne} ({aktualni_datum.strftime("%d.%m.")}){zvyrazneni}</th>'
+    )
+hlavicka_dny.append(
+    '<th rowspan="2" style="padding: 8px 10px; border: 1px solid #cfd6df; text-align: center; '
+    'vertical-align: middle; background-color: #e6ebf2; min-width: 110px;">Čas</th>'
 )
+hlavicka_dny.append("</tr>")
+html_parts.append("".join(hlavicka_dny))
+
+# Druhý řádek hlavičky: podélně rozdělené kurty K1 | K2 pro každý den
+hlavicka_kurty = ['<tr style="background-color: #f8f9fb;">']
+for _ in range(len(DNY_V_TYDNU)):
+    hlavicka_kurty.append(
+        '<th style="padding: 5px 6px; border-top: 1px solid #cfd6df; border-bottom: 2px solid #9aa5b4; '
+        'border-left: 1px solid #cfd6df; border-right: 1px solid #8c96a5; text-align: center; min-width: 115px;">Kurt 1</th>'
+    )
+    hlavicka_kurty.append(
+        '<th style="padding: 5px 6px; border-top: 1px solid #cfd6df; border-bottom: 2px solid #9aa5b4; '
+        'border-left: 1px solid #8c96a5; border-right: 2px solid #b5beca; text-align: center; min-width: 115px;">Kurt 2</th>'
+    )
+hlavicka_kurty.append("</tr></thead><tbody>")
+html_parts.append("".join(hlavicka_kurty))
+
+# Řádky časových bloků
+for blok in CASOVE_BLOKY:
+    radek_html = ["<tr>"]
+    for den_idx in range(len(DNY_V_TYDNU)):
+        k1_obsah, k1_obsazeno = bunka_kurtu(1, den_idx, blok)
+        k2_obsah, k2_obsazeno = bunka_kurtu(2, den_idx, blok)
+
+        k1_bg = "#eef6ee" if k1_obsazeno else "#ffffff"
+        k2_bg = "#eef6ee" if k2_obsazeno else "#ffffff"
+
+        radek_html.append(
+            f'<td style="padding: 7px 6px; border: 1px solid #d5dce4; border-right: 1px solid #7f8a99; '
+            f'background-color: {k1_bg}; text-align: center; vertical-align: middle;">{k1_obsah}</td>'
+        )
+        radek_html.append(
+            f'<td style="padding: 7px 6px; border: 1px solid #d5dce4; border-left: 1px solid #7f8a99; '
+            f'border-right: 2px solid #b5beca; background-color: {k2_bg}; text-align: center; '
+            f'vertical-align: middle;">{k2_obsah}</td>'
+        )
+
+    radek_html.append(
+        f'<td style="padding: 7px 10px; border: 1px solid #cfd6df; background-color: #f4f6f9; '
+        f'font-weight: 600; text-align: center; vertical-align: middle; white-space: nowrap;">'
+        f'{html.escape(blok)}</td>'
+    )
+    radek_html.append("</tr>")
+    html_parts.append("".join(radek_html))
+
+html_parts.append("</tbody></table></div>")
+st.markdown("".join(html_parts), unsafe_allow_html=True)
 
 # --- TÝDENNÍ FINANČNÍ SOUHRN ---
 st.divider()
