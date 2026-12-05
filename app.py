@@ -1,7 +1,9 @@
+import io
 import os
 import html
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 import psycopg2
 from datetime import timedelta, date
 
@@ -47,6 +49,21 @@ def get_secret_value(key):
     if key in st.secrets:
         return str(st.secrets[key])
     return None
+
+def get_history_pin():
+    pin = get_secret_value("HISTORIE_PIN")
+    return pin.strip() if pin else "1234"
+
+def je_historicky_datum(cilove_datum):
+    return cilove_datum < date.today()
+
+def over_kod_historie(cilove_datum, zadany_kod):
+    if not je_historicky_datum(cilove_datum):
+        return True, None
+    spravny_kod = get_history_pin()
+    if (zadany_kod or "").strip() == spravny_kod:
+        return True, None
+    return False, "Pro uložení nebo mazání v již proběhlém dni zadejte platný 4místný kód (HISTORIE_PIN)."
 
 def get_database_url():
     url = get_secret_value("DATABASE_URL")
@@ -176,7 +193,11 @@ def posli_zpravu_telegram(text):
         pass
 
 # --- POMOCNÁ FUNKCE PRO ULOŽENÍ REZERVACE ---
-def uloz_rezervaci(kurt_val, datum_val, blok_val, jmeno_val, cena_val, pravidelna_val):
+def uloz_rezervaci(kurt_val, datum_val, blok_val, jmeno_val, cena_val, pravidelna_val, pin_val=""):
+    ok_pin, chyba_pin = over_kod_historie(datum_val, pin_val)
+    if not ok_pin:
+        return False, chyba_pin
+
     conn = get_connection()
     cur = conn.cursor()
     den_idx = datum_val.weekday()
@@ -210,6 +231,7 @@ def uloz_rezervaci(kurt_val, datum_val, blok_val, jmeno_val, cena_val, pravideln
         f"Cena: {cena_val} Kč\n"
         f"Typ: {typ_text}"
     )
+    return True, None
 
 # --- NAČTENÍ AKTUÁLNÍCH ČLENŮ KLUBU ---
 clenove_zaznamy = nacti_cleny_klubu()
@@ -219,29 +241,6 @@ moznosti_hrace = ["— Ruční zadání (nečlen / jiný nájemce) —"] + jen_j
 # --- STAV PRO POSUN DNŮ ---
 if "vybrane_datum" not in st.session_state:
     st.session_state.vybrane_datum = date.today()
-
-# --- OVLÁDÁNÍ POSUNU DNŮ / TÝDNŮ ---
-col_nav1, col_nav2, col_nav3, col_nav4, col_nav5 = st.columns([1.2, 1.2, 1, 1.2, 1.2])
-with col_nav1:
-    if st.button("◀ Předchozí den", use_container_width=True):
-        st.session_state.vybrane_datum -= timedelta(days=1)
-        st.rerun()
-with col_nav2:
-    if st.button("Další den ▶", use_container_width=True):
-        st.session_state.vybrane_datum += timedelta(days=1)
-        st.rerun()
-with col_nav3:
-    if st.button("Dnes", use_container_width=True):
-        st.session_state.vybrane_datum = date.today()
-        st.rerun()
-with col_nav4:
-    if st.button("◀ Týden", use_container_width=True):
-        st.session_state.vybrane_datum -= timedelta(days=7)
-        st.rerun()
-with col_nav5:
-    if st.button("Týden ▶", use_container_width=True):
-        st.session_state.vybrane_datum += timedelta(days=7)
-        st.rerun()
 
 vybrane_datum = st.session_state.vybrane_datum
 pondeli = vybrane_datum - timedelta(days=vybrane_datum.weekday())
@@ -264,6 +263,131 @@ def nacti_rezervace_tydne(pondeli_date):
     conn.close()
     return rows
 
+# --- HISTORIE TÝDNŮ: TRŽBY A SPRÁVCI ---
+def nacti_historii_tydnu():
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT id, kurt, datum, den_v_tydnu, casovy_blok, jmeno, cena, je_pravidelna
+        FROM rezervace
+        ORDER BY datum ASC;
+    """)
+    vsechny_rez = cur.fetchall()
+
+    cur.execute("""
+        SELECT tyden_pondeli, spravce_jmeno
+        FROM spravci_tydne
+        ORDER BY tyden_pondeli DESC;
+    """)
+    spravci_rows = cur.fetchall()
+    cur.close()
+    conn.close()
+
+    mapa_spravcu = {pondeli_d: jmeno for pondeli_d, jmeno in spravci_rows}
+
+    dnes_pondeli = date.today() - timedelta(days=date.today().weekday())
+    nejstarsi_pondeli = dnes_pondeli
+
+    for r in vsechny_rez:
+        r_datum = r[2]
+        r_pondeli = r_datum - timedelta(days=r_datum.weekday())
+        if r_pondeli < nejstarsi_pondeli:
+            nejstarsi_pondeli = r_pondeli
+
+    for p_datum in mapa_spravcu:
+        if p_datum < nejstarsi_pondeli:
+            nejstarsi_pondeli = p_datum
+
+    prehled = []
+    aktualni_p = dnes_pondeli
+    while aktualni_p >= nejstarsi_pondeli:
+        aktualni_n = aktualni_p + timedelta(days=6)
+        mapa_tydne = {}
+
+        for r in vsechny_rez:
+            r_id, kurt, r_datum, den_idx, blok, jmeno, cena, pravidelna = r
+            if pravidelna:
+                den_v_tydnu_datum = aktualni_p + timedelta(days=den_idx)
+                if r_datum > den_v_tydnu_datum:
+                    continue
+            else:
+                if not (aktualni_p <= r_datum <= aktualni_n):
+                    continue
+
+            klic = (kurt, den_idx, blok)
+            if klic not in mapa_tydne or not pravidelna:
+                mapa_tydne[klic] = cena
+
+        trzba_tyden = sum(mapa_tydne.values())
+        spravce = mapa_spravcu.get(aktualni_p, "—")
+
+        if trzba_tyden > 0 or spravce != "—" or aktualni_p == dnes_pondeli:
+            prehled.append({
+                "pondeli": aktualni_p,
+                "nedele": aktualni_n,
+                "obdobi": f"{aktualni_p.strftime('%d.%m.%Y')} – {aktualni_n.strftime('%d.%m.%Y')}",
+                "spravce": spravce,
+                "trzba": trzba_tyden,
+            })
+
+        aktualni_p -= timedelta(days=7)
+
+    return prehled
+
+def vytvor_excel_historie(historie_tydnu):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Historie tydnu"
+
+    hlavicka = ["Týden (Po – Ne)", "Služba (správce)", "Vybrané peníze (Kč)"]
+    ws.append(hlavicka)
+
+    header_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    header_font = Font(bold=True, color="111827")
+
+    for col_idx in range(1, 4):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    celkem = 0
+    for polozka in historie_tydnu:
+        trzba_val = int(polozka["trzba"])
+        celkem += trzba_val
+        ws.append([polozka["obdobi"], polozka["spravce"], trzba_val])
+
+    sum_row_idx = len(historie_tydnu) + 2
+    ws.cell(row=sum_row_idx, column=1, value="Celkem")
+    ws.cell(row=sum_row_idx, column=2, value="")
+    ws.cell(row=sum_row_idx, column=3, value=celkem)
+
+    total_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    total_font = Font(bold=True, color="111827")
+    for col_idx in range(1, 4):
+        c = ws.cell(row=sum_row_idx, column=col_idx)
+        c.fill = total_fill
+        c.font = total_font
+
+    for r_idx in range(2, sum_row_idx + 1):
+        ws.cell(row=r_idx, column=1).alignment = Alignment(horizontal="center")
+        ws.cell(row=r_idx, column=2).alignment = Alignment(horizontal="center")
+        c_trzba = ws.cell(row=r_idx, column=3)
+        c_trzba.alignment = Alignment(horizontal="right")
+        c_trzba.number_format = "#,##0"
+
+    ws.column_dimensions["A"].width = 26
+    ws.column_dimensions["B"].width = 24
+    ws.column_dimensions["C"].width = 22
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
 rezervace = nacti_rezervace_tydne(pondeli)
 spravce_tydne = nacti_spravce_tydne(pondeli)
 
@@ -273,18 +397,28 @@ st.markdown(f"**Správce:** {spravce_tydne if spravce_tydne else '—'}")
 
 # --- RYCHLÁ ZÁLOŽKA PRO ZADÁNÍ REZERVACE DO KONKRÉTNÍHO POLÍČKA ---
 with st.expander("📝 Rychlé zadání pronájmu (výběr dne, času a kurtu)", expanded=False):
+    r_den_idx = st.selectbox(
+        "Den v týdnu",
+        options=list(range(7)),
+        index=vybrane_datum.weekday(),
+        format_func=lambda idx: f"{DNY_V_TYDNU[idx]} ({(pondeli + timedelta(days=idx)).strftime('%d.%m.%Y')})",
+        key="rz_den"
+    )
+    r_cilove_datum = pondeli + timedelta(days=r_den_idx)
+    r_pin = ""
+    if je_historicky_datum(r_cilove_datum):
+        r_pin = st.text_input(
+            "4místný kód pro zásah do historie",
+            max_chars=4,
+            type="password",
+            key="rz_pin"
+        )
+
     with st.form("rychle_zadani", clear_on_submit=True):
-        c1, c2, c3 = st.columns(3)
+        c1, c2 = st.columns(2)
         with c1:
-            r_den_idx = st.selectbox(
-                "Den v týdnu",
-                options=list(range(7)),
-                index=vybrane_datum.weekday(),
-                format_func=lambda idx: f"{DNY_V_TYDNU[idx]} ({(pondeli + timedelta(days=idx)).strftime('%d.%m.%Y')})"
-            )
-        with c2:
             r_blok = st.selectbox("Časový blok", CASOVE_BLOKY)
-        with c3:
+        with c2:
             r_kurt = st.selectbox("Kurt", KURTY, format_func=lambda x: f"Kurt č. {x}")
 
         c4, c5, c6 = st.columns(3)
@@ -303,17 +437,30 @@ with st.expander("📝 Rychlé zadání pronájmu (výběr dne, času a kurtu)",
             if not final_jmeno:
                 st.warning("Vyberte člena klubu nebo zadejte jméno ručně.")
             else:
-                cilove_datum = pondeli + timedelta(days=r_den_idx)
-                uloz_rezervaci(r_kurt, cilove_datum, r_blok, final_jmeno, r_cena, r_pravidelna)
-                st.success(f"Uloženo: Kurt č. {r_kurt}, {cilove_datum.strftime('%d.%m.%Y')} ({r_blok}) – {final_jmeno}.")
-                st.rerun()
+                ok_uloz, chyba_uloz = uloz_rezervaci(
+                    r_kurt, r_cilove_datum, r_blok, final_jmeno, r_cena, r_pravidelna, pin_val=r_pin
+                )
+                if not ok_uloz:
+                    st.error(chyba_uloz)
+                else:
+                    st.success(f"Uloženo: Kurt č. {r_kurt}, {r_cilove_datum.strftime('%d.%m.%Y')} ({r_blok}) – {final_jmeno}.")
+                    st.rerun()
 
-# --- POSTRANNÍ PANEL: REZERVACE, SPRÁVCE TÝDNE, ČLENOVÉ A MAZÁNÍ ---
+# --- POSTRANNÍ PANEL: NOVÁ REZERVACE, SMAZÁNÍ REZERVACE, SPRÁVCE A ČLENOVÉ ---
 with st.sidebar:
     st.header("➕ Nová rezervace")
+    f_datum = st.date_input("Datum (nebo začátek pravidelného pronájmu)", value=vybrane_datum, key="sb_datum")
+    f_pin = ""
+    if je_historicky_datum(f_datum):
+        f_pin = st.text_input(
+            "4místný kód pro zásah do historie",
+            max_chars=4,
+            type="password",
+            key="sb_nova_pin"
+        )
+
     with st.form("nova_rezervace", clear_on_submit=True):
         f_kurt = st.selectbox("Kurt", KURTY, format_func=lambda x: f"Kurt č. {x}")
-        f_datum = st.date_input("Datum (nebo začátek pravidelného pronájmu)", value=vybrane_datum)
         f_blok = st.selectbox("Časový blok", CASOVE_BLOKY)
         f_clen = st.selectbox("Člen klubu", moznosti_hrace, key="sb_clen")
         f_jmeno = st.text_input("Nebo jméno hráče / nájemce ručně")
@@ -327,9 +474,96 @@ with st.sidebar:
             if not final_jmeno:
                 st.warning("Vyberte člena klubu nebo vyplňte jméno.")
             else:
-                uloz_rezervaci(f_kurt, f_datum, f_blok, final_jmeno, f_cena, f_pravidelna)
-                st.success("Rezervace uložena!")
+                ok_uloz, chyba_uloz = uloz_rezervaci(
+                    f_kurt, f_datum, f_blok, final_jmeno, f_cena, f_pravidelna, pin_val=f_pin
+                )
+                if not ok_uloz:
+                    st.error(chyba_uloz)
+                else:
+                    st.success("Rezervace uložena!")
+                    st.rerun()
+
+    st.divider()
+    st.header("🗑️ Smazat rezervaci")
+    polozky_ke_smazani = []
+    for r in rezervace:
+        r_id, kurt, r_datum, den_idx, blok, jmeno, cena, pravidelna = r
+        aktualni_den_datum = pondeli + timedelta(days=den_idx)
+        if pravidelna and r_datum > aktualni_den_datum:
+            continue
+        typ_popis = "🔁 Pravidelná" if pravidelna else f"📅 {r_datum.strftime('%d.%m.')}"
+        nazev_dne = DNY_V_TYDNU[den_idx]
+        popis = f"Kurt {kurt} | {nazev_dne} {blok} | {jmeno} ({cena} Kč) [{typ_popis}]"
+        polozky_ke_smazani.append((popis, r_id, pravidelna, aktualni_den_datum, kurt, den_idx, blok, jmeno, cena))
+
+    if polozky_ke_smazani:
+        vybrana_polozka = st.selectbox(
+            "Vyberte rezervaci ke smazání:",
+            options=polozky_ke_smazani,
+            format_func=lambda x: x[0]
+        )
+        (
+            popis_polozky,
+            id_ke_smazani,
+            je_pravidelna_mazana,
+            datum_polozky,
+            kurt_polozky,
+            den_idx_polozky,
+            blok_polozky,
+            jmeno_polozky,
+            cena_polozky,
+        ) = vybrana_polozka
+
+        je_v_historii = je_historicky_datum(datum_polozky)
+        pin_mazani = ""
+        if je_v_historii:
+            pin_mazani = st.text_input(
+                "4místný kód pro zásah do historie",
+                max_chars=4,
+                type="password",
+                key="sb_smaz_pin"
+            )
+
+        if st.button("🗑️ Smazat vybranou rezervaci", type="primary"):
+            ok_pin, chyba_pin = over_kod_historie(datum_polozky, pin_mazani)
+            if not ok_pin:
+                st.error(chyba_pin)
+            else:
+                conn = get_connection()
+                cur = conn.cursor()
+
+                if je_pravidelna_mazana and not je_v_historii:
+                    posledni_den_historie = datum_polozky - timedelta(days=1)
+                    cur.execute("SELECT datum FROM rezervace WHERE id = %s;", (id_ke_smazani,))
+                    row_datum = cur.fetchone()
+                    puvodni_datum = row_datum[0] if row_datum else datum_polozky
+
+                    if puvodni_datum < datum_polozky:
+                        cur.execute("""
+                            UPDATE rezervace
+                            SET datum = %s, den_v_tydnu = %s
+                            WHERE id = %s;
+                        """, (posledni_den_historie, posledni_den_historie.weekday(), id_ke_smazani))
+                        zprava_po_smazani = "Pravidelná rezervace byla ukončena od vybraného dne dál; starší historie zůstala zachována."
+                    else:
+                        cur.execute("DELETE FROM rezervace WHERE id = %s;", (id_ke_smazani,))
+                        zprava_po_smazani = "Pravidelná rezervace byla odstraněna."
+                else:
+                    cur.execute("DELETE FROM rezervace WHERE id = %s;", (id_ke_smazani,))
+                    zprava_po_smazani = "Rezervace pro vybraný den byla smazána."
+
+                conn.commit()
+                cur.close()
+                conn.close()
+
+                posli_zpravu_telegram(
+                    f"🗑️ Zrušena rezervace – TJ Sokol Hrabová\n"
+                    f"Položka: {popis_polozky}"
+                )
+                st.success(zprava_po_smazani)
                 st.rerun()
+    else:
+        st.caption("V tomto týdnu nejsou žádné rezervace ke smazání.")
 
     st.divider()
     st.header("🛡️ Správce na týden")
@@ -369,45 +603,6 @@ with st.sidebar:
     else:
         st.caption("V databázi zatím nejsou žádní členové.")
 
-    st.divider()
-    st.header("🗑️ Smazat rezervaci")
-    polozky_ke_smazani = []
-    for r in rezervace:
-        r_id, kurt, r_datum, den_idx, blok, jmeno, cena, pravidelna = r
-        aktualni_den_datum = pondeli + timedelta(days=den_idx)
-        if pravidelna and r_datum > aktualni_den_datum:
-            continue
-        typ_popis = "🔁 Pravidelná" if pravidelna else f"📅 {r_datum.strftime('%d.%m.')}"
-        nazev_dne = DNY_V_TYDNU[den_idx]
-        popis = f"Kurt {kurt} | {nazev_dne} {blok} | {jmeno} ({cena} Kč) [{typ_popis}]"
-        polozky_ke_smazani.append((popis, r_id, pravidelna))
-
-    if polozky_ke_smazani:
-        vybrana_polozka = st.selectbox(
-            "Vyberte rezervaci ke smazání:",
-            options=polozky_ke_smazani,
-            format_func=lambda x: x[0]
-        )
-        if st.button("🗑️ Smazat vybranou rezervaci", type="primary"):
-            _, id_ke_smazani, je_pravidelna_mazana = vybrana_polozka
-            conn = get_connection()
-            cur = conn.cursor()
-            cur.execute("DELETE FROM rezervace WHERE id = %s", (id_ke_smazani,))
-            conn.commit()
-            cur.close()
-            conn.close()
-            posli_zpravu_telegram(
-                f"🗑️ Zrušena rezervace – TJ Sokol Hrabová\n"
-                f"Položka: {vybrana_polozka[0]}"
-            )
-            if je_pravidelna_mazana:
-                st.info("Pravidelná rezervace byla odstraněna ze všech týdnů.")
-            else:
-                st.success("Jednorázová rezervace byla smazána.")
-            st.rerun()
-    else:
-        st.caption("V tomto týdnu nejsou žádné rezervace ke smazání.")
-
 # --- MAPOVÁNÍ REZERVACÍ ---
 celkova_trzba_tyden = 0
 mapa_rez = {}
@@ -431,9 +626,8 @@ def bunka_kurtu(kurt_cislo, den_idx, blok):
         return f"{ikona}{html.escape(jmeno)}<br><small>({cena} Kč)</small>", True
     return "—", False
 
-# --- VYKRESLENÍ ROZPISU: STICKY ČAS, KONTRAST PRO DARK MODE A VYCENTROVÁNÍ DNE ---
+# --- VYKRESLENÍ ROZPISU: NAPEVMO KURTY VLEVO (1 / 2) I ČAS VPRAVO ---
 scroll_container_id = f"rozpis-scroll-{vybrane_datum.isoformat()}"
-target_col_attr = f'data-target-col="{vybrane_datum.weekday() + 1}"'
 
 html_parts = [
     f"""
@@ -441,24 +635,22 @@ html_parts = [
     <table style="width: 100%; border-collapse: separate; border-spacing: 0; text-align: center; font-size: 0.9rem; color: #111827; background-color: #ffffff;">
       <thead>
         <tr style="background-color: #eef2f6; color: #111827;">
-          <th style="padding: 8px 6px; border-right: 1px solid #cfd6df; border-bottom: 2px solid #8c96a5; text-align: center; min-width: 52px; color: #111827; background-color: #eef2f6;">Kurt</th>
+          <th style="position: sticky; left: 0; z-index: 3; padding: 8px 6px; border-right: 2px solid #8c96a5; border-bottom: 2px solid #8c96a5; text-align: center; min-width: 44px; color: #111827; background-color: #e2e8f0;">Kurt</th>
     """
 ]
 
-# Hlavička dnů (jeden sloupec pro každý den)
 for den_idx, nazev_dne in enumerate(DNY_V_TYDNU):
     aktualni_datum = pondeli + timedelta(days=den_idx)
     je_vybrany = aktualni_datum == vybrane_datum
     zvyrazneni = " 📌" if je_vybrany else ""
     hl_bg = "#dbeafe" if je_vybrany else "#eef2f6"
-    col_marker = f' data-col-idx="{den_idx + 1}"' if je_vybrany else ""
+    col_marker = f' data-vybrany-den="1"' if je_vybrany else ""
     html_parts.append(
         f'<th{col_marker} style="padding: 8px 8px; border-right: 1px solid #cfd6df; border-bottom: 2px solid #8c96a5; '
         f'text-align: center; min-width: 135px; color: #111827; background-color: {hl_bg};">'
         f'{nazev_dne} ({aktualni_datum.strftime("%d.%m.")}){zvyrazneni}</th>'
     )
 
-# Hlavička Čas napevno vpravo
 html_parts.append(
     '<th style="position: sticky; right: 0; z-index: 3; padding: 8px 10px; '
     'border-left: 2px solid #8c96a5; border-bottom: 2px solid #8c96a5; '
@@ -466,14 +658,12 @@ html_parts.append(
     '</tr></thead><tbody>'
 )
 
-# Dva řádky (K1 nahoře, K2 dole) pro každý časový blok
 for blok in CASOVE_BLOKY:
-    # --- ŘÁDEK PRO KURT 1 ---
     radek_k1 = [
         '<tr>',
-        '<td style="padding: 6px 6px; border-top: 2px solid #8c96a5; border-bottom: 1px dashed #b5beca; '
-        'border-right: 1px solid #cfd6df; background-color: #f8fafc; color: #111827; '
-        'font-weight: 600; text-align: center; vertical-align: middle;">K1</td>'
+        '<td style="position: sticky; left: 0; z-index: 2; padding: 6px 6px; border-top: 2px solid #8c96a5; '
+        'border-bottom: 1px dashed #b5beca; border-right: 2px solid #8c96a5; background-color: #edf2f7; '
+        'color: #111827; font-weight: 700; text-align: center; vertical-align: middle;">1</td>'
     ]
     for den_idx in range(len(DNY_V_TYDNU)):
         k1_obsah, k1_obsazeno = bunka_kurtu(1, den_idx, blok)
@@ -483,7 +673,6 @@ for blok in CASOVE_BLOKY:
             f'border-right: 1px solid #d5dce4; background-color: {k1_bg}; color: #111827; '
             f'text-align: center; vertical-align: middle;">{k1_obsah}</td>'
         )
-    # Buňka Čas napevno vpravo přes oba řádky
     radek_k1.append(
         f'<td rowspan="2" style="position: sticky; right: 0; z-index: 2; padding: 7px 10px; '
         f'border-top: 2px solid #8c96a5; border-bottom: 2px solid #8c96a5; border-left: 2px solid #8c96a5; '
@@ -493,12 +682,11 @@ for blok in CASOVE_BLOKY:
     radek_k1.append('</tr>')
     html_parts.append("".join(radek_k1))
 
-    # --- ŘÁDEK PRO KURT 2 ---
     radek_k2 = [
         '<tr>',
-        '<td style="padding: 6px 6px; border-top: 1px dashed #b5beca; border-bottom: 2px solid #8c96a5; '
-        'border-right: 1px solid #cfd6df; background-color: #f8fafc; color: #111827; '
-        'font-weight: 600; text-align: center; vertical-align: middle;">K2</td>'
+        '<td style="position: sticky; left: 0; z-index: 2; padding: 6px 6px; border-top: 1px dashed #b5beca; '
+        'border-bottom: 2px solid #8c96a5; border-right: 2px solid #8c96a5; background-color: #edf2f7; '
+        'color: #111827; font-weight: 700; text-align: center; vertical-align: middle;">2</td>'
     ]
     for den_idx in range(len(DNY_V_TYDNU)):
         k2_obsah, k2_obsazeno = bunka_kurtu(2, den_idx, blok)
@@ -511,25 +699,131 @@ for blok in CASOVE_BLOKY:
     radek_k2.append('</tr>')
     html_parts.append("".join(radek_k2))
 
-html_parts.append(
+html_parts.append("</tbody></table></div>")
+st.markdown("".join(html_parts), unsafe_allow_html=True)
+
+components.html(
     f"""
-    </tbody></table></div>
     <script>
       (function() {{
-        const box = document.getElementById("{scroll_container_id}");
-        if (!box) return;
-        const target = box.querySelector('[data-col-idx]');
-        if (!target) return;
-        const boxRect = box.getBoundingClientRect();
-        const targetRect = target.getBoundingClientRect();
-        const offset = (targetRect.left - boxRect.left) + box.scrollLeft - (box.clientWidth / 2) + (target.clientWidth / 2);
-        box.scrollLeft = Math.max(0, offset);
+        const parentDoc = window.parent ? window.parent.document : document;
+        function centerSelectedDay() {{
+          const box = parentDoc.getElementById("{scroll_container_id}");
+          if (!box) return false;
+          const target = box.querySelector('[data-vybrany-den="1"]');
+          if (!target) return false;
+          const boxRect = box.getBoundingClientRect();
+          const targetRect = target.getBoundingClientRect();
+          const leftStickyWidth = 44;
+          const rightStickyWidth = 105;
+          const visibleWidth = Math.max(80, box.clientWidth - leftStickyWidth - rightStickyWidth);
+          const targetOffset = (targetRect.left - boxRect.left) + box.scrollLeft - leftStickyWidth;
+          const centeredScroll = targetOffset - (visibleWidth / 2) + (target.clientWidth / 2);
+          box.scrollLeft = Math.max(0, centeredScroll);
+          return true;
+        }}
+        if (!centerSelectedDay()) {{
+          setTimeout(centerSelectedDay, 150);
+          setTimeout(centerSelectedDay, 450);
+        }}
       }})();
     </script>
-    """
+    """,
+    height=0,
 )
-st.markdown("".join(html_parts), unsafe_allow_html=True)
 
 # --- TÝDENNÍ FINANČNÍ SOUHRN ---
 st.divider()
 st.metric(label="💰 Celková tržba za vybraný týden (oba kurty dohromady)", value=f"{celkova_trzba_tyden:,} Kč".replace(",", " "))
+
+# --- OVLÁDÁNÍ POSUNU DNŮ / TÝDNŮ POD CELKOVÝM SOUČTEM ---
+col_nav1, col_nav2, col_nav3, col_nav4, col_nav5 = st.columns([1.2, 1.2, 1, 1.2, 1.2])
+with col_nav1:
+    if st.button("◀ Předchozí den", use_container_width=True):
+        st.session_state.vybrane_datum -= timedelta(days=1)
+        st.rerun()
+with col_nav2:
+    if st.button("Další den ▶", use_container_width=True):
+        st.session_state.vybrane_datum += timedelta(days=1)
+        st.rerun()
+with col_nav3:
+    if st.button("Dnes", use_container_width=True):
+        st.session_state.vybrane_datum = date.today()
+        st.rerun()
+with col_nav4:
+    if st.button("◀ Týden", use_container_width=True):
+        st.session_state.vybrane_datum -= timedelta(days=7)
+        st.rerun()
+with col_nav5:
+    if st.button("Týden ▶", use_container_width=True):
+        st.session_state.vybrane_datum += timedelta(days=7)
+        st.rerun()
+
+# --- HISTORIE TRŽEB A SLUŽEB (SPRÁVCŮ) PO TÝDNECH + EXPORT DO EXCELU ---
+st.divider()
+with st.expander("📊 Historie týdnů: vybrané peníze a služba (správce)", expanded=False):
+    historie_tydnu = nacti_historii_tydnu()
+    if historie_tydnu:
+        celkem_historie = sum(item["trzba"] for item in historie_tydnu)
+        st.caption(f"Celkový součet za zobrazené týdny: **{celkem_historie:,} Kč**".replace(",", " "))
+
+        try:
+            excel_bytes = vytvor_excel_historie(historie_tydnu)
+            st.download_button(
+                label="📥 Stáhnout historii do Excelu (.xlsx)",
+                data=excel_bytes,
+                file_name=f"historie_kurty_hrabova_{date.today().isoformat()}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        except ModuleNotFoundError:
+            csv_lines = ["Týden (Po – Ne);Služba (správce);Vybrané peníze (Kč)"]
+            for item in historie_tydnu:
+                csv_lines.append(f"{item['obdobi']};{item['spravce']};{item['trzba']}")
+            csv_lines.append(f"Celkem;;{celkem_historie}")
+            st.download_button(
+                label="📥 Stáhnout historii jako CSV (doplňte openpyxl pro .xlsx)",
+                data="\n".join(csv_lines).encode("utf-8-sig"),
+                file_name=f"historie_kurty_hrabova_{date.today().isoformat()}.csv",
+                mime="text/csv",
+            )
+
+        radky_html = [
+            """
+            <div style="overflow-x: auto; border: 1px solid #9aa5b4; border-radius: 8px; margin-top: 10px; margin-bottom: 10px;">
+            <table style="width: 100%; border-collapse: collapse; text-align: center; font-size: 0.9rem; color: #111827; background-color: #ffffff;">
+              <thead>
+                <tr style="background-color: #e2e8f0; color: #111827;">
+                  <th style="padding: 8px; border-bottom: 2px solid #8c96a5; border-right: 1px solid #cfd6df;">Týden (Po – Ne)</th>
+                  <th style="padding: 8px; border-bottom: 2px solid #8c96a5; border-right: 1px solid #cfd6df;">Služba (správce)</th>
+                  <th style="padding: 8px; border-bottom: 2px solid #8c96a5;">Vybrané peníze</th>
+                </tr>
+              </thead>
+              <tbody>
+            """
+        ]
+
+        for idx, polozka in enumerate(historie_tydnu):
+            bg_row = "#f8fafc" if idx % 2 == 1 else "#ffffff"
+            trzba_fmt = f"{polozka['trzba']:,} Kč".replace(",", " ")
+            radky_html.append(
+                f'<tr style="background-color: {bg_row}; color: #111827;">'
+                f'<td style="padding: 7px 8px; border-bottom: 1px solid #d5dce4; border-right: 1px solid #d5dce4;">{polozka["obdobi"]}</td>'
+                f'<td style="padding: 7px 8px; border-bottom: 1px solid #d5dce4; border-right: 1px solid #d5dce4; font-weight: 600;">{html.escape(polozka["spravce"])}</td>'
+                f'<td style="padding: 7px 8px; border-bottom: 1px solid #d5dce4; font-weight: 700;">{trzba_fmt}</td>'
+                f'</tr>'
+            )
+
+        radky_html.append("</tbody></table></div>")
+        st.markdown("".join(radky_html), unsafe_allow_html=True)
+
+        vybrany_tyden_hist = st.selectbox(
+            "Otevřít konkrétní týden v rozpisu:",
+            options=historie_tydnu,
+            format_func=lambda x: f"{x['obdobi']} | Správce: {x['spravce']} | {x['trzba']} Kč",
+            key="hist_vyber_tydne"
+        )
+        if st.button("📅 Zobrazit vybraný týden v rozpisu", key="hist_skocit_btn"):
+            st.session_state.vybrane_datum = vybrany_tyden_hist["pondeli"]
+            st.rerun()
+    else:
+        st.caption("Zatím nejsou v databázi žádné historické záznamy.")
